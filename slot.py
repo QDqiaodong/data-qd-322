@@ -222,9 +222,11 @@ class JobQueue:
 
     # -- public API --------------------------------------------------------
 
-    def submit(self, label, source, after=None):
+    def submit(self, label, source, after=None, *, retain_manifest=False):
         if not _valid_label(label):
             raise ValueError('label must be 1..64 ASCII alphanumeric characters')
+        if not isinstance(retain_manifest, bool):
+            raise ValueError('retain_manifest must be a boolean')
         source = Path(source)
         if not source.is_file():
             raise ValueError('source must be an existing regular file')
@@ -262,6 +264,7 @@ class JobQueue:
                 'after': deps,
                 'state': 'pending',
                 'chain': None,
+                'retain_manifest': retain_manifest,
             }
             registry['order'].append(label)
             self._refresh(registry)
@@ -281,6 +284,28 @@ class JobQueue:
             if state == 'done':
                 return state, job['length'], job['chain']
             return state, None, None
+
+    def _manifest_path(self, label):
+        return self.jobs_dir / (label + '.manifest.json')
+
+    def manifest(self, label):
+        """Return the delivered block manifest for a retain-manifest done job.
+
+        The manifest is written by the digest worker from the exact bytes it
+        delivered, so it stays readable after a controller reopen or after the
+        original source file has been deleted.  Jobs that never opted in or
+        are not done yet return ``None``; unknown labels raise ``ValueError``.
+        """
+        if not _valid_label(label):
+            raise ValueError('unknown label: %r' % label)
+        with self._meta_lock():
+            registry = self._load_registry()
+            job = registry['jobs'].get(label)
+            if job is None:
+                raise ValueError('unknown label: %r' % label)
+            if job.get('state') != 'done' or not job.get('retain_manifest'):
+                return None
+            return json.loads(self._manifest_path(label).read_text())
 
     def run_one(self, observe=None):
         self._acquire_slot()
@@ -395,9 +420,15 @@ class JobQueue:
             source = Path(job['source'])
             progress = self._progress_path(label)
 
-        child = subprocess.Popen(
-            [sys.executable, '-B', str(worker), str(source), str(progress)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        worker_cmd = [sys.executable, '-B', str(worker), str(source), str(progress)]
+        if job.get('retain_manifest'):
+            # The worker writes the per-block manifest beside the checkpoint as
+            # soon as the final chunk is checkpointed, before the complete
+            # progress record can be finalized by a reopened controller.
+            worker_cmd.append(str(self._manifest_path(label)))
+        child = subprocess.Popen(worker_cmd,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                bufsize=0)
         try:
             try:
                 reply = self._reply(child)

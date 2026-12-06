@@ -15,6 +15,27 @@
 
 The worker gained a `C` command (durable checkpoint, process stays alive) alongside the original `R/S/Y` protocol used by `Slot`.
 
+## Delivered block manifest
+
+`JobQueue.submit(label, source, after=None, *, retain_manifest=False)` accepts the keyword-only flag. When enabled and the job reaches `done`, `JobQueue.manifest(label)` returns
+
+```python
+{"length": <bytes>, "chain": <rolling SHA-256 hex>, "blocks": [<SHA-256 of each 4 KiB block>, ...]}
+```
+
+Blocks are the job's sequential 4 KiB chunks with the final block shortened to the actual tail length; every digest is lowercase hex and the rolling chain uses the same `sha256(chain + block)` construction as the worker. The worker writes the manifest from the exact bytes it delivered, durably before the complete checkpoint, so the manifest survives a controller reopen and remains readable after the source file is deleted. Jobs that are not `done` (including pending/blocked/`input_changed`) or did not opt in return `None`; an unknown label raises `ValueError`. Calls to `Slot` and jobs submitted without the flag are unchanged (the worker's third argument is optional).
+
+## Replica repair (`replica.py`)
+
+`Replica(image)` wraps an existing regular image file (size equal to the manifest length, at most 64 MiB) inside its dedicated directory. Block numbers start at 0 and `read_block(index)` returns the current image block's bytes (short tail for the last block; `ValueError` out of range), lock-free and safe for concurrent readers while writes are serialized by an `flock`.
+
+- `begin(manifest)` validates the fields, block count and image length (`ValueError` on any mismatch) and returns the ascending list of representative block numbers still to download. A mismatched position whose expected content already exists at any same-length, same-digest block of the pre-repair image is reused locally — even when that source position is itself pending repair (e.g. an `A/B` swap). Distinct missing contents are requested once, at the smallest target block number. Repeating `begin` with the same manifest returns the still-outstanding requests; a different active manifest raises `ValueError`.
+- `put(index, data)` accepts only requested representative indices and verifies block length and SHA-256 (`ValueError` on failure, requests unchanged). A accepted content is staged for every target position it fills; repeating the same data is a durable no-op. Each accepted block is fsynced before the call returns, so SIGKILL of the writer afterwards loses nothing; sessions and staging are file-backed and may be driven by different processes in batches.
+- `activate()` raises `RuntimeError` while blocks are missing; otherwise it materializes reuse blocks from the untouched image, verifies the rolling digest of the assembled result (`ValueError` on mismatch), and only then writes the corrected blocks into the image and fsyncs. Until activation succeeds the image path is never modified, so all readers keep seeing pre-repair bytes; a failed rolling check leaves the image untouched. Success writes a durable committed marker and removes staging, so reopened readers see the repaired image and later `begin`/`put`/`activate`/`abort` raise `RuntimeError`.
+- `abort()` removes staging and the session without touching the image; `put`/`activate`/`abort` with no active task raise `RuntimeError`, and a fresh repair may start afterwards.
+
+All auxiliary files (lock, session plan, per-target flat staging files, committed marker) live next to the image. Extra allocated space (`st_blocks * 512`, excluding the initial image) stays within `256 KiB + 256*N + 4096*D` for N blocks and D initially mismatched positions; the replica never holds image contents across calls. `test_replica.py` exercises the `A,B,C,C` / `B,A,X,X` acceptance flow with a SIGKILLed writer, the bad-chain failure and abort-restart, cross-process reads/batches and the space bound; `test_manifest.py` covers manifest persistence and kill/resume handoffs.
+
 ## Run locally
 
 Python 3.9+ with the standard library. The demo hashes two synthetic files and runs a short urgent job while a longer job yields its slot.
