@@ -9,6 +9,24 @@ from pathlib import Path
 CHUNK = 4096
 
 
+def write_state(state, identity, position, chain, complete):
+    temporary = state.with_suffix('.tmp')
+    with temporary.open('w') as out:
+        json.dump({'source': identity, 'position': position, 'chain': chain.hex(),
+                   'complete': complete}, out)
+        out.flush()
+        os.fsync(out.fileno())
+    temporary.replace(state)
+    try:
+        directory = os.open(str(state.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        pass
+
+
 def process(source, state):
     data = source.read_bytes()
     identity = hashlib.sha256(data).hexdigest()
@@ -25,14 +43,14 @@ def process(source, state):
         if not command:
             return 4
         if command == b'Y':
-            temporary = state.with_suffix('.tmp')
-            with temporary.open('w') as out:
-                json.dump({'source': identity, 'position': position, 'chain': chain.hex(),
-                           'complete': position == len(data)}, out)
-                out.flush()
-                os.fsync(out.fileno())
-            temporary.replace(state)
+            write_state(state, identity, position, chain, position == len(data))
             return 0
+        if command == b'C':
+            # Durable checkpoint that keeps the worker alive and holding the slot.
+            write_state(state, identity, position, chain, position == len(data))
+            sys.stdout.buffer.write(b'K')
+            sys.stdout.buffer.flush()
+            continue
         if command != b'S':
             return 5
         part = data[position:position + CHUNK]
