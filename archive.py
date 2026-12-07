@@ -41,6 +41,10 @@ _LOCK = 'archive.lock'
 _MANIFEST_DIR = 'manifests'
 _SHARD_SUFFIX = '.bin'
 _TMP_SUFFIX = '.tmp'
+_CLONE_META = 'clone.json'
+_CLONE_BLOCKS_DIR = 'blocks'
+_CLONE_BLOCK_SUFFIX = '.blk'
+_CLONE_META_VERSION = 1
 
 
 def _valid_name(name):
@@ -67,6 +71,20 @@ def _xor_bytes(left, right):
     value = (int.from_bytes(left.ljust(size, b'\0'), 'big')
              ^ int.from_bytes(right.ljust(size, b'\0'), 'big'))
     return value.to_bytes(size, 'big')
+
+
+def _write_stride_entry(handle, slot, block):
+    """Write one fixed-4096-stride shard entry at ``slot * CHUNK``.
+
+    The meaningful ``block`` may be the shortened final tail; the remainder
+    of its stride is zero-padded so every produced shard has the exact full
+    layout the original ``store`` writes and ``restore`` expects.
+    """
+    handle.seek(slot * CHUNK)
+    handle.write(block)
+    padding = CHUNK - len(block)
+    if padding > 0:
+        handle.write(b'\x00' * padding)
 
 
 def _atomic_write_json(path, payload):
@@ -434,6 +452,113 @@ class Archive:
             data = self._recover(manifest, length, count, half, present)
             self._install_destination(Path(destination), data)
 
+    # -- thin clone (read/write overlay + approved seal) --------------------
+
+    def _validate_overlay_path(self, overlay):
+        """Resolve and validate the dedicated clone workspace directory."""
+        if not isinstance(overlay, (str, os.PathLike)):
+            raise ValueError('overlay must be an existing local directory path')
+        try:
+            path = Path(overlay).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError('invalid overlay path: %s' % exc) from exc
+        if not path.is_dir():
+            raise ValueError('overlay must be an existing dedicated directory')
+        for managed in (self.root, *self.volumes):
+            # Reject equality or any containment in either direction so the
+            # workspace can never live inside (or contain) library/media data.
+            if (path == managed or managed in path.parents
+                    or path in managed.parents):
+                raise ValueError(
+                    'overlay must lie outside the library root and media directories')
+        return path
+
+    def open_clone(self, base, overlay, *, dirty_limit):
+        """Open a thin, overlay-backed clone of registered archive *base*.
+
+        The clone follows the base length and 4096-byte block layout.  Only
+        overwritten blocks and a small binding metadata file are kept inside
+        the already-existing *overlay* directory; the base media are never
+        modified and the whole image is never read up front.  Reopening with
+        the same ``(base, overlay, dirty_limit)`` restores the persisted
+        overlays; a different binding raises ``ValueError``.
+        """
+        if not _valid_name(base):
+            raise ValueError('base must be a registered archive name')
+        overlay_path = self._validate_overlay_path(overlay)
+        if isinstance(dirty_limit, bool) or not isinstance(dirty_limit, int):
+            raise ValueError('dirty_limit must be a non-boolean integer')
+
+        with self._locked():
+            self.index = self._load_index()
+            self._check_configuration()
+            entry = self.index['archives'].get(base)
+            if entry is None:
+                raise ValueError('base archive is not registered: %r' % base)
+            length = entry['length']
+            count = entry['blocks']
+            if dirty_limit < 0 or dirty_limit > count:
+                raise ValueError(
+                    'dirty_limit must be an integer in [0, %d]' % count)
+
+            meta_path = overlay_path / _CLONE_META
+            blocks_dir = overlay_path / _CLONE_BLOCKS_DIR
+            if meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text())
+                except (OSError, ValueError) as exc:
+                    raise ValueError('clone overlay metadata is unreadable') from exc
+                if not isinstance(meta, dict) or meta.get('version') != _CLONE_META_VERSION \
+                        or meta.get('base') != base \
+                        or meta.get('dirty_limit') != dirty_limit \
+                        or meta.get('length') != length \
+                        or meta.get('blocks') != count:
+                    raise ValueError(
+                        'overlay is already bound to a different base or dirty_limit')
+            else:
+                meta = None
+
+            blocks_dir.mkdir(exist_ok=True)
+            dirty = {}
+            try:
+                entries = list(os.scandir(blocks_dir))
+            except OSError:
+                entries = []
+            for item in entries:
+                if not item.is_file(follow_symlinks=False):
+                    continue
+                fname = item.name
+                if not fname.endswith(_CLONE_BLOCK_SUFFIX):
+                    continue
+                stem = fname[:-len(_CLONE_BLOCK_SUFFIX)]
+                if not stem.isascii() or not stem.isdigit():
+                    continue
+                index = int(stem)
+                if not 0 <= index < count:
+                    continue
+                try:
+                    size = item.stat().st_size
+                except OSError:
+                    continue
+                if size != _block_length(length, index):
+                    continue
+                dirty[index] = Path(item.path)
+
+            # Persist the reconciled binding/state so a reopened clone (and
+            # any later diagnostic) sees exactly the covered block set.
+            payload = {
+                'version': _CLONE_META_VERSION,
+                'base': base,
+                'length': length,
+                'blocks': count,
+                'dirty_limit': dirty_limit,
+                'dirty': sorted(dirty),
+            }
+            _atomic_write_json(meta_path, payload)
+
+            return Clone(self, base, overlay_path, length, count,
+                         dirty_limit, dirty)
+
     # -- store internals -----------------------------------------------------
 
     def _write_shards(self, name, shard_bytes, reservation):
@@ -590,3 +715,466 @@ class Archive:
             except OSError:
                 pass
             raise RuntimeError('failed to install restored file: %s' % exc) from exc
+
+
+class _StripeReader:
+    """Reuse open base-shard handles for one seal call.
+
+    Handles are opened lazily per volume and closed when the seal finishes;
+    this avoids tens of thousands of open/close cycles on a 64 MiB image while
+    keeping every read a bounded ``seek`` + short ``read``.
+    """
+
+    def __init__(self, clone):
+        self._clone = clone
+        self._handles = {}
+
+    def read_entry(self, volume_index, slot, entry_length):
+        if volume_index not in self._handles:
+            path = self._clone._archive._shard_path(
+                volume_index, self._clone._base)
+            try:
+                self._handles[volume_index] = path.open('rb')
+            except OSError:
+                self._handles[volume_index] = None
+        handle = self._handles[volume_index]
+        if handle is None:
+            return None
+        try:
+            handle.seek(slot * CHUNK)
+            entry = handle.read(entry_length)
+        except OSError:
+            return None
+        if len(entry) != entry_length:
+            return None
+        return entry
+
+    def close(self):
+        for handle in self._handles.values():
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        self._handles.clear()
+
+
+class Clone:
+    """Overlay-backed thin clone of one registered :class:`Archive` base.
+
+    Block geometry is inherited from the base manifest (4096-byte strides,
+    one shortened final tail).  Covered blocks live as individual files in
+    the overlay workspace; uncovered blocks are served one stripe at a time
+    from the three media shards and always verified against the trusted base
+    manifest before being returned.  ``seal`` streams the assembled logical
+    image into a brand-new three-shard archive without ever holding the whole
+    image in memory.
+    """
+
+    def __init__(self, archive, base, overlay, length, count,
+                 dirty_limit, dirty):
+        self._archive = archive
+        self._base = base
+        self._overlay = overlay
+        self._length = length
+        self._count = count
+        self._dirty_limit = dirty_limit
+        # index -> overlay block path; only the covered-set is retained in
+        # memory, never the block contents (bounded per-call buffers only).
+        self._dirty = dict(dirty)
+        self._meta_path = overlay / _CLONE_META
+        self._blocks_dir = overlay / _CLONE_BLOCKS_DIR
+        self._manifest_cache = None
+
+    # -- basic properties ----------------------------------------------------
+
+    @property
+    def base(self):
+        return self._base
+
+    @property
+    def overlay(self):
+        return self._overlay
+
+    @property
+    def dirty_limit(self):
+        return self._dirty_limit
+
+    @property
+    def dirty_count(self):
+        return len(self._dirty)
+
+    def _block_length(self, index):
+        return _block_length(self._length, index)
+
+    @staticmethod
+    def _check_index(index, count):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError('block index must be an integer')
+        if index < 0 or index >= count:
+            raise ValueError('block index %r is out of range [0, %d)'
+                             % (index, count))
+        return index
+
+    def _base_manifest(self):
+        if self._manifest_cache is None:
+            path = self._archive._manifest_path(self._base)
+            try:
+                manifest = json.loads(path.read_text())
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(
+                    'trusted base manifest for %r is unreadable' % self._base) from exc
+            self._archive._validate_manifest(manifest)
+            self._manifest_cache = manifest
+        return self._manifest_cache
+
+    # -- overlay persistence -------------------------------------------------
+
+    def _persist_meta(self):
+        payload = {
+            'version': _CLONE_META_VERSION,
+            'base': self._base,
+            'length': self._length,
+            'blocks': self._count,
+            'dirty_limit': self._dirty_limit,
+            'dirty': sorted(self._dirty),
+        }
+        _atomic_write_json(self._meta_path, payload)
+
+    def _read_overlay_block(self, index):
+        path = self._dirty[index]
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError('overlay block %d is unreadable: %s'
+                                % (index, exc)) from exc
+        if len(data) != self._block_length(index):
+            raise RuntimeError('overlay block %d has the wrong stored length'
+                              % index)
+        return data
+
+    # -- stripe-scoped base reads --------------------------------------------
+
+    def _read_entry(self, volume_index, slot, entry_length, reader=None):
+        """Read one stride entry of a base shard.
+
+        Returns the exact ``entry_length`` meaningful bytes, or ``None`` when
+        the volume/shard is inaccessible or the entry is truncated.  Only the
+        requested byte range is touched; whole shards are never read.  A
+        per-seal :class:`_StripeReader` may reuse open handles for the
+        duration of one call; standalone reads open the shard anew so media
+        changes between calls are always observed.
+        """
+        if reader is not None:
+            return reader.read_entry(volume_index, slot, entry_length)
+        path = self._archive._shard_path(volume_index, self._base)
+        try:
+            with path.open('rb') as handle:
+                handle.seek(slot * CHUNK)
+                entry = handle.read(entry_length)
+        except OSError:
+            return None
+        if len(entry) != entry_length:
+            return None
+        return entry
+
+    def _resolve_base_block(self, index, manifest, reader=None):
+        """Return the verified base block *index*, rebuilding within its stripe.
+
+        The direct encoded entry is checked first against the trusted manifest
+        digest.  A missing/corrupt direct entry is rebuilt from the other two
+        entries of the same stripe (``A = B XOR C`` / ``B = A XOR C``; the
+        absent final B is zero).  Only the target block's own stripe is read.
+        """
+        length = self._length
+        count = self._count
+        half = (count + 1) // 2
+        expected_digest = manifest['blocks'][index]
+        expected_len = self._block_length(index)
+
+        if index < half:
+            # Target is A_j with j = index.
+            j = index
+            direct = self._read_entry(0, j, expected_len, reader)
+            if direct is not None \
+                    and hashlib.sha256(direct).hexdigest() == expected_digest:
+                return direct
+
+            a_len = expected_len
+            b_exists = half + j < count
+            b_len = _block_length(length, half + j) if b_exists else 0
+            c_len = max(a_len, b_len)
+            c_entry = self._read_entry(2, j, c_len, reader)
+            b_entry = self._read_entry(1, j, b_len, reader) if b_exists else b''
+
+            candidates = []
+            if c_entry is not None:
+                if b_exists and b_entry is not None:
+                    rebuilt = _xor_bytes(b_entry, c_entry)[:expected_len]
+                    candidates.append(rebuilt)
+                elif not b_exists:
+                    # C_j = A_j XOR 0 for the B-less final stripe.
+                    candidates.append(c_entry[:expected_len])
+        else:
+            # Target is B_j with j = index - half.
+            j = index - half
+            direct = self._read_entry(1, j, expected_len, reader)
+            if direct is not None \
+                    and hashlib.sha256(direct).hexdigest() == expected_digest:
+                return direct
+
+            a_len = _block_length(length, j)
+            c_len = max(a_len, expected_len)
+            a_entry = self._read_entry(0, j, a_len, reader)
+            c_entry = self._read_entry(2, j, c_len, reader)
+
+            candidates = []
+            if a_entry is not None and c_entry is not None:
+                rebuilt = _xor_bytes(a_entry, c_entry)[:expected_len]
+                candidates.append(rebuilt)
+
+        for candidate in candidates:
+            if len(candidate) == expected_len \
+                    and hashlib.sha256(candidate).hexdigest() == expected_digest:
+                return candidate
+
+        raise RuntimeError(
+            'base block %d cannot be verified from its stripe of %r'
+            % (index, self._base))
+
+    def _resolve_logical(self, index, manifest=None, reader=None):
+        """Overlay-first logical block resolution (used by reads and seal)."""
+        if index in self._dirty:
+            return self._read_overlay_block(index)
+        if manifest is None:
+            manifest = self._base_manifest()
+        return self._resolve_base_block(index, manifest, reader)
+
+    # -- public API -----------------------------------------------------------
+
+    def read_block(self, index):
+        """Return logical block *index* (exact base block length).
+
+        Overlay covers win; uncovered blocks are verified against the base
+        manifest with same-stripe reconstruction when needed.  A block that
+        cannot be verified raises ``RuntimeError``; bad indices raise
+        ``ValueError``.
+        """
+        self._check_index(index, self._count)
+        with self._archive._locked(shared=True):
+            return self._resolve_logical(index)
+
+    def write_block(self, index, data):
+        """Overwrite logical block *index* with exact-length ``bytes``.
+
+        Writing an already covered block replaces its payload without growing
+        the distinct-block usage; covering a new block beyond ``dirty_limit``
+        raises ``RuntimeError`` and leaves all existing covers intact.
+        """
+        self._check_index(index, self._count)
+        if not isinstance(data, bytes):
+            raise ValueError('block data must be exactly bytes')
+        expected_len = self._block_length(index)
+        if len(data) != expected_len:
+            raise ValueError(
+                'block %d requires exactly %d bytes, got %d'
+                % (index, expected_len, len(data)))
+
+        with self._archive._locked():
+            if index not in self._dirty and len(self._dirty) >= self._dirty_limit:
+                raise RuntimeError(
+                    'dirty_limit %d exhausted: no new distinct block may be '
+                    'covered' % self._dirty_limit)
+
+            self._blocks_dir.mkdir(exist_ok=True)
+            target = self._blocks_dir / ('%d%s' % (index, _CLONE_BLOCK_SUFFIX))
+            temporary = target.with_name(target.name + _TMP_SUFFIX)
+            try:
+                with temporary.open('wb') as out:
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, target)
+                _fsync_dir(self._blocks_dir)
+            except OSError as exc:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise RuntimeError('failed to persist overlay block %d: %s'
+                                   % (index, exc)) from exc
+
+            self._dirty[index] = target
+            self._persist_meta()
+
+    # -- sealing --------------------------------------------------------------
+
+    def seal(self, name, *, expected_chain):
+        """Publish the current logical image as a new three-shard archive.
+
+        *expected_chain* is the approver's independently computed rolling
+        digest of the approved target bytes (64 lowercase hex).  The new
+        manifest is assembled in logical block order from overlay blocks and
+        verifiable base blocks using bounded per-block buffers.  A digest
+        mismatch is ``ValueError``; any media/verification/quota failure is
+        ``RuntimeError`` and rolls the attempt back completely, leaving the
+        overlay covers usable and ``name`` unregistered.
+        """
+        if not _valid_name(name):
+            raise ValueError(
+                'archive name must be 1..64 ASCII alphanumeric characters')
+        if not _is_hex64(expected_chain):
+            raise ValueError(
+                'expected_chain must be 64 lowercase hexadecimal characters')
+
+        with self._archive._locked():
+            return self._seal_locked(name, expected_chain)
+
+    def _seal_locked(self, name, expected_chain):
+        archive = self._archive
+        archive.index = archive._load_index()
+        archive._check_configuration()
+        if name in archive.index['archives']:
+            raise ValueError('archive name already stored: %r' % name)
+
+        manifest = self._base_manifest()
+        length = self._length
+        count = self._count
+        half = (count + 1) // 2
+        reservation = CHUNK * half
+
+        used = sum(entry['reservation']
+                   for entry in archive.index['archives'].values())
+        if used + reservation > archive.quota:
+            raise RuntimeError('media volume quota exceeded while sealing %r'
+                               % name)
+        for volume in archive.volumes:
+            if not volume.is_dir() or not os.access(volume, os.R_OK | os.W_OK):
+                raise RuntimeError('a media volume is unavailable or not writable')
+
+        targets = [archive._shard_path(volume_index, name)
+                   for volume_index in range(VOLUME_COUNT)]
+        temps = [path.with_name(path.name + _TMP_SUFFIX) for path in targets]
+
+        # Clear leftovers of an interrupted earlier attempt at this name.
+        for path in targets + temps:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+        handles = []
+        reader = _StripeReader(self)
+        digests = []
+        chain = bytes(32)
+        try:
+            handles = [tmp.open('w+b') for tmp in temps]
+
+            # Pass 1 — logical order: new block digests, rolling chain, and
+            # the A (volume 0) / B (volume 1) fixed-stride shard entries.
+            for index in range(count):
+                block = self._resolve_logical(index, manifest, reader)
+                expected_len = _block_length(length, index)
+                if not isinstance(block, bytes) or len(block) != expected_len:
+                    raise RuntimeError(
+                        'logical block %d resolved with an invalid length' % index)
+                digests.append(hashlib.sha256(block).hexdigest())
+                chain = hashlib.sha256(chain + block).digest()
+                if index < half:
+                    _write_stride_entry(handles[0], index, block)
+                else:
+                    _write_stride_entry(handles[1], index - half, block)
+
+            if chain.hex() != expected_chain:
+                raise ValueError(
+                    'sealed rolling digest %s does not match the approved '
+                    'expected_chain %s' % (chain.hex(), expected_chain))
+
+            # Pass 2 — stripe order: C_j = A_j XOR B_j (missing B is zero).
+            for j in range(half):
+                a_block = self._resolve_logical(j, manifest, reader)
+                if half + j < count:
+                    b_block = self._resolve_logical(half + j, manifest, reader)
+                else:
+                    b_block = b''
+                c_block = _xor_bytes(a_block, b_block)
+                _write_stride_entry(handles[2], j, c_block)
+
+            for handle in handles:
+                handle.flush()
+                os.fsync(handle.fileno())
+            expected_sizes = (half * CHUNK,
+                              (count - half) * CHUNK,
+                              half * CHUNK)
+            for handle, expected_size in zip(handles, expected_sizes):
+                if handle.seek(0, os.SEEK_END) != expected_size:
+                    raise RuntimeError('sealed shard layout has the wrong size')
+        except ValueError:
+            self._close_handles(handles)
+            reader.close()
+            archive._discard_shards(name)
+            raise
+        except OSError as exc:
+            self._close_handles(handles)
+            reader.close()
+            archive._discard_shards(name)
+            raise RuntimeError('failed to write sealed shards: %s' % exc) from exc
+        except RuntimeError:
+            self._close_handles(handles)
+            reader.close()
+            archive._discard_shards(name)
+            raise
+        finally:
+            self._close_handles(handles)
+            reader.close()
+
+        # Publish the three shards atomically per volume.
+        try:
+            for volume_index, (tmp, target) in enumerate(zip(temps, targets)):
+                os.replace(tmp, target)
+                _fsync_dir(archive.volumes[volume_index])
+                if target.stat().st_size > reservation:
+                    raise RuntimeError('archive shard exceeds its reservation')
+        except OSError as exc:
+            archive._discard_shards(name)
+            raise RuntimeError('failed to publish sealed shards: %s' % exc) from exc
+        except RuntimeError:
+            archive._discard_shards(name)
+            raise
+
+        new_manifest = {
+            'length': length,
+            'chain': chain.hex(),
+            'blocks': digests,
+        }
+        try:
+            _atomic_write_json(archive._manifest_path(name), new_manifest)
+            archive.index['archives'][name] = {
+                'length': length,
+                'blocks': count,
+                'reservation': reservation,
+            }
+            archive._store_index()
+            archive._verify_volume_invariants()
+        except BaseException:
+            archive._discard_shards(name)
+            for path in (archive._manifest_path(name),
+                         archive._manifest_path(name).with_name(
+                             archive._manifest_path(name).name + _TMP_SUFFIX)):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            raise
+
+        return new_manifest
+
+    @staticmethod
+    def _close_handles(handles):
+        for handle in handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
